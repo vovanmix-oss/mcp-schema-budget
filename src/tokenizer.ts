@@ -136,12 +136,20 @@ export function measureSchemaStats(schema: Record<string, unknown>): {
  * Computes the per-component context-token breakdown for a single MCP tool definition.
  */
 export function measureToolTokens(tool: McpToolDefinition): ToolTokenBreakdown {
+  const validInput =
+    typeof tool.inputSchema === 'object' && tool.inputSchema !== null && !Array.isArray(tool.inputSchema)
+      ? tool.inputSchema
+      : undefined;
+  const validOutput =
+    typeof tool.outputSchema === 'object' && tool.outputSchema !== null && !Array.isArray(tool.outputSchema)
+      ? tool.outputSchema
+      : undefined;
   const nameTokens = Math.max(1, estimateTextTokens(tool.name));
   const descriptionTokens = estimateTextTokens(tool.description ?? '');
-  const inputSchemaTokens = estimateJsonSchemaTokens(tool.inputSchema);
-  const outputSchemaTokens = estimateJsonSchemaTokens(tool.outputSchema);
+  const inputSchemaTokens = estimateJsonSchemaTokens(validInput);
+  const outputSchemaTokens = estimateJsonSchemaTokens(validOutput);
   const framingOverheadTokens = 12;
-  const stats = measureSchemaStats(tool.inputSchema);
+  const stats = validInput ? measureSchemaStats(validInput) : { propertyCount: 0, maxDepth: 0 };
 
   return {
     name: tool.name,

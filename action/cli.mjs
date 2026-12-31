@@ -525,11 +525,19 @@ function sarifToJUnit(log, options) {
 }
 
 // src/dialects.ts
-var ALL_DIALECTS = [
+var DEFAULT_DIALECTS = [
   "mcp-2026-core",
   "anthropic-claude",
   "openai-strict",
   "google-gemini"
+];
+var ALL_DIALECTS = [
+  "mcp-2026-core",
+  "anthropic-claude",
+  "anthropic-strict",
+  "openai-strict",
+  "google-gemini",
+  "google-gemini-openapi"
 ];
 var MCP_TOOL_NAME_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 var OPENAI_TOOL_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -545,6 +553,11 @@ var OPENAI_STRICT_FORBIDDEN_KEYWORDS = [
   "dependentRequired",
   "dependentSchemas",
   "patternProperties",
+  "propertyNames",
+  "unevaluatedProperties",
+  "minProperties",
+  "maxProperties",
+  "format",
   "minLength",
   "maxLength",
   "pattern",
@@ -555,7 +568,11 @@ var OPENAI_STRICT_FORBIDDEN_KEYWORDS = [
   "multipleOf",
   "minItems",
   "maxItems",
-  "uniqueItems"
+  "uniqueItems",
+  "unevaluatedItems",
+  "contains",
+  "minContains",
+  "maxContains"
 ];
 var ANTHROPIC_UNSUPPORTED_KEYWORDS = [
   "oneOf",
@@ -566,7 +583,22 @@ var ANTHROPIC_UNSUPPORTED_KEYWORDS = [
   "else",
   "dependentRequired",
   "dependentSchemas",
-  "patternProperties"
+  "patternProperties",
+  "propertyNames",
+  "unevaluatedProperties",
+  "minProperties",
+  "maxProperties",
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "multipleOf",
+  "maxItems",
+  "uniqueItems",
+  "unevaluatedItems",
+  "contains",
+  "minContains",
+  "maxContains"
 ];
 function hasJsonType(node, expected) {
   const t = node["type"];
@@ -588,7 +620,7 @@ function resolveJsonPointer(root, pointer) {
   }
   return isPlainObj(curr) ? curr : void 0;
 }
-function validateToolDialects(tool, dialects = ALL_DIALECTS, requireDescriptions = true) {
+function validateToolDialects(tool, dialects = DEFAULT_DIALECTS, requireDescriptions = true) {
   const issues = [];
   const enabledAll = new Set(dialects);
   if (enabledAll.has("mcp-2026-core")) {
@@ -623,20 +655,24 @@ function validateToolDialects(tool, dialects = ALL_DIALECTS, requireDescriptions
       message: `OpenAI function names must match /^[A-Za-z0-9_-]{1,64}$/ (found "${tool.name}")`
     });
   }
-  if (enabledAll.has("anthropic-claude") && !ANTHROPIC_TOOL_NAME_RE.test(tool.name)) {
+  const hasAnthropic = enabledAll.has("anthropic-claude") || enabledAll.has("anthropic-strict");
+  const anthropicDialect = enabledAll.has("anthropic-strict") ? "anthropic-strict" : "anthropic-claude";
+  if (hasAnthropic && !ANTHROPIC_TOOL_NAME_RE.test(tool.name)) {
     issues.push({
       ruleId: "MSB402",
-      dialect: "anthropic-claude",
+      dialect: anthropicDialect,
       severity: "error",
       toolName: tool.name,
       schemaPath: "/name",
       message: `Anthropic Claude tool names must match /^[A-Za-z0-9_-]{1,128}$/ (found "${tool.name}")`
     });
   }
-  if (enabledAll.has("google-gemini") && !GEMINI_TOOL_NAME_RE.test(tool.name)) {
+  const hasGemini = enabledAll.has("google-gemini") || enabledAll.has("google-gemini-openapi");
+  const geminiDialect = enabledAll.has("google-gemini") ? "google-gemini" : "google-gemini-openapi";
+  if (hasGemini && !GEMINI_TOOL_NAME_RE.test(tool.name)) {
     issues.push({
       ruleId: "MSB204",
-      dialect: "google-gemini",
+      dialect: geminiDialect,
       severity: "error",
       toolName: tool.name,
       schemaPath: "/name",
@@ -665,10 +701,10 @@ function validateToolDialects(tool, dialects = ALL_DIALECTS, requireDescriptions
       message: `MCP root inputSchema.type must be "object" (found ${JSON.stringify(root["type"])})`
     });
   }
-  if (enabledAll.has("anthropic-claude") || enabledAll.has("openai-strict")) {
+  if (hasAnthropic || enabledAll.has("openai-strict")) {
     for (const rootComb of ["oneOf", "anyOf", "allOf"]) {
       if (root[rootComb] !== void 0) {
-        const dialect = enabledAll.has("anthropic-claude") ? "anthropic-claude" : "openai-strict";
+        const dialect = hasAnthropic ? anthropicDialect : "openai-strict";
         issues.push({
           ruleId: "MSB005",
           dialect,
@@ -717,11 +753,13 @@ function validateToolDialects(tool, dialects = ALL_DIALECTS, requireDescriptions
             });
           }
           const isLocalPointer = ref === "#" || ref.startsWith("#/");
+          const treeHasGemini = enabled.has("google-gemini") || enabled.has("google-gemini-openapi");
+          const treeGeminiDialect = enabled.has("google-gemini") ? "google-gemini" : "google-gemini-openapi";
           if (!isLocalPointer) {
-            if (enabled.has("google-gemini") || enabled.has("mcp-2026-core")) {
+            if (treeHasGemini || enabled.has("mcp-2026-core")) {
               issues.push({
                 ruleId: "MSB101",
-                dialect: enabled.has("google-gemini") ? "google-gemini" : "mcp-2026-core",
+                dialect: treeHasGemini ? treeGeminiDialect : "mcp-2026-core",
                 severity: "error",
                 toolName: tool.name,
                 schemaPath: `${path}/$ref`,
@@ -730,14 +768,14 @@ function validateToolDialects(tool, dialects = ALL_DIALECTS, requireDescriptions
             }
             return;
           }
-          if (enabled.has("google-gemini")) {
+          if (enabled.has("google-gemini-openapi")) {
             issues.push({
               ruleId: "MSB102",
-              dialect: "google-gemini",
+              dialect: "google-gemini-openapi",
               severity: "error",
               toolName: tool.name,
               schemaPath: `${path}/$ref`,
-              message: `Gemini functionDeclarations.parameters rejects $ref ("${ref}"); inline definitions before registration`
+              message: `Legacy Gemini OpenAPI functionDeclarations.parameters rejects $ref ("${ref}"); use parametersJsonSchema or inline definitions`
             });
           }
           const target = defs.get(ref) ?? resolveJsonPointer(schemaRoot, ref);
@@ -769,11 +807,12 @@ function validateToolDialects(tool, dialects = ALL_DIALECTS, requireDescriptions
           walk(target, `${path}->$ref`, depth + 1);
           visitingRefs.delete(ref);
         }
-        if (enabled.has("google-gemini")) {
+        if (enabled.has("google-gemini") || enabled.has("google-gemini-openapi")) {
+          const gemD = enabled.has("google-gemini") ? "google-gemini" : "google-gemini-openapi";
           if (node["patternProperties"] !== void 0) {
             issues.push({
               ruleId: "MSB201",
-              dialect: "google-gemini",
+              dialect: gemD,
               severity: "error",
               toolName: tool.name,
               schemaPath: `${path}/patternProperties`,
@@ -783,21 +822,21 @@ function validateToolDialects(tool, dialects = ALL_DIALECTS, requireDescriptions
           if (Array.isArray(node["enum"]) && node["enum"].length === 0) {
             issues.push({
               ruleId: "MSB202",
-              dialect: "google-gemini",
+              dialect: gemD,
               severity: "error",
               toolName: tool.name,
               schemaPath: `${path}/enum`,
               message: 'Empty "enum" array is invalid in Gemini and OpenAI tool schemas'
             });
           }
-          if (isPlainObj(node["additionalProperties"]) || node["additionalProperties"] === true) {
+          if (enabled.has("google-gemini-openapi") && (isPlainObj(node["additionalProperties"]) || node["additionalProperties"] === true)) {
             issues.push({
               ruleId: "MSB203",
-              dialect: "google-gemini",
+              dialect: "google-gemini-openapi",
               severity: "error",
               toolName: tool.name,
               schemaPath: `${path}/additionalProperties`,
-              message: 'Gemini tool schemas reject open or map-typed "additionalProperties" schemas'
+              message: 'Legacy Gemini OpenAPI parameters reject open or map-typed "additionalProperties" schemas'
             });
           }
         }
@@ -826,38 +865,61 @@ function validateToolDialects(tool, dialects = ALL_DIALECTS, requireDescriptions
             }
           }
         }
-        if (enabled.has("anthropic-claude")) {
+        if (enabled.has("anthropic-claude") || enabled.has("anthropic-strict")) {
+          const anthD = enabled.has("anthropic-strict") ? "anthropic-strict" : "anthropic-claude";
           for (const kw of ANTHROPIC_UNSUPPORTED_KEYWORDS) {
             if (node[kw] !== void 0) {
               if (depth === 1 && kw === "oneOf") continue;
               issues.push({
                 ruleId: "MSB403",
-                dialect: "anthropic-claude",
+                dialect: anthD,
                 severity: "error",
                 toolName: tool.name,
                 schemaPath: `${path}/${kw}`,
-                message: `Anthropic Claude strict tool schemas reject keyword "${kw}"`
+                message: `Anthropic Claude structured tool schemas reject keyword "${kw}"`
               });
             }
+          }
+          if (typeof node["minItems"] === "number" && node["minItems"] > 1) {
+            issues.push({
+              ruleId: "MSB403",
+              dialect: anthD,
+              severity: "error",
+              toolName: tool.name,
+              schemaPath: `${path}/minItems`,
+              message: `Anthropic Claude structured tool schemas only support "minItems" of 0 or 1 (found ${node["minItems"]})`
+            });
           }
           if (node["anyOf"] !== void 0 && (node["type"] !== void 0 || node["properties"] !== void 0)) {
             issues.push({
               ruleId: "MSB404",
-              dialect: "anthropic-claude",
+              dialect: anthD,
               severity: "error",
               toolName: tool.name,
               schemaPath: `${path}/anyOf`,
               message: 'Anthropic Claude tool schemas reject combining "anyOf" with sibling "type" or "properties"'
             });
           }
-          if (node["additionalProperties"] === true || isPlainObj(node["additionalProperties"])) {
+          if (enabled.has("anthropic-strict")) {
+            const isObjHere = hasJsonType(node, "object") || isPlainObj(node["properties"]);
+            if (isObjHere && node["additionalProperties"] !== false) {
+              issues.push({
+                ruleId: "MSB405",
+                dialect: "anthropic-strict",
+                severity: "error",
+                toolName: tool.name,
+                schemaPath: `${path}/additionalProperties`,
+                message: 'Anthropic Claude strict: true tool schemas require "additionalProperties: false" on every object node'
+              });
+            }
+          } else if (node["additionalProperties"] === true || isPlainObj(node["additionalProperties"])) {
             issues.push({
               ruleId: "MSB405",
               dialect: "anthropic-claude",
-              severity: "error",
+              severity: "warning",
               toolName: tool.name,
               schemaPath: `${path}/additionalProperties`,
-              message: 'Anthropic Claude strict tool schemas reject open or map-typed "additionalProperties" (must be false or omitted)'
+              message: 'Open or map-typed "additionalProperties" cannot be compiled in Anthropic Claude strict mode'
             });
           }
         }
@@ -924,14 +986,26 @@ function validateToolDialects(tool, dialects = ALL_DIALECTS, requireDescriptions
           const hasItems = node["items"] !== void 0;
           const hasPrefixItems = Array.isArray(node["prefixItems"]) && node["prefixItems"].length > 0;
           if (!hasItems && !hasPrefixItems) {
-            issues.push({
-              ruleId: "MSB008",
-              dialect: "mcp-2026-core",
-              severity: "error",
-              toolName: tool.name,
-              schemaPath: `${path}/items`,
-              message: 'Array schema is missing "items" (or non-empty "prefixItems"), which fails OpenAI and Gemini function compilers'
-            });
+            const strictArrayDialect = enabled.has("openai-strict") ? "openai-strict" : enabled.has("google-gemini") ? "google-gemini" : enabled.has("google-gemini-openapi") ? "google-gemini-openapi" : enabled.has("anthropic-strict") ? "anthropic-strict" : void 0;
+            if (strictArrayDialect) {
+              issues.push({
+                ruleId: "MSB008",
+                dialect: strictArrayDialect,
+                severity: "error",
+                toolName: tool.name,
+                schemaPath: `${path}/items`,
+                message: 'Array schema is missing "items" (or non-empty "prefixItems"), which fails strict LLM function compilers'
+              });
+            } else if (enabled.has("mcp-2026-core")) {
+              issues.push({
+                ruleId: "MSB008",
+                dialect: "mcp-2026-core",
+                severity: "warning",
+                toolName: tool.name,
+                schemaPath: `${path}/items`,
+                message: 'Array schema omits "items" (valid in JSON Schema 2020-12, but recommended for cross-client compatibility)'
+              });
+            }
           }
           if (isPlainObj(node["items"])) {
             walk(node["items"], `${path}/items`, depth + 1);
@@ -949,7 +1023,7 @@ function validateToolDialects(tool, dialects = ALL_DIALECTS, requireDescriptions
         }
         for (const comb of ["anyOf", "oneOf", "allOf"]) {
           if (Array.isArray(node[comb])) {
-            if (enabled.has("anthropic-claude") && depth > 5) {
+            if ((enabled.has("anthropic-claude") || enabled.has("anthropic-strict")) && depth > 5) {
               issues.push({
                 ruleId: "MSB401",
                 dialect: "anthropic-claude",
@@ -1129,12 +1203,14 @@ function measureSchemaStats(schema) {
   return { propertyCount, maxDepth };
 }
 function measureToolTokens(tool) {
+  const validInput = typeof tool.inputSchema === "object" && tool.inputSchema !== null && !Array.isArray(tool.inputSchema) ? tool.inputSchema : void 0;
+  const validOutput = typeof tool.outputSchema === "object" && tool.outputSchema !== null && !Array.isArray(tool.outputSchema) ? tool.outputSchema : void 0;
   const nameTokens = Math.max(1, estimateTextTokens(tool.name));
   const descriptionTokens = estimateTextTokens(tool.description ?? "");
-  const inputSchemaTokens = estimateJsonSchemaTokens(tool.inputSchema);
-  const outputSchemaTokens = estimateJsonSchemaTokens(tool.outputSchema);
+  const inputSchemaTokens = estimateJsonSchemaTokens(validInput);
+  const outputSchemaTokens = estimateJsonSchemaTokens(validOutput);
   const framingOverheadTokens = 12;
-  const stats = measureSchemaStats(tool.inputSchema);
+  const stats = validInput ? measureSchemaStats(validInput) : { propertyCount: 0, maxDepth: 0 };
   return {
     name: tool.name,
     nameTokens,
@@ -1167,7 +1243,8 @@ function extractToolsFromPayload(payload) {
     if (!isObj(entry) || typeof entry["name"] !== "string") {
       throw new Error(`Invalid MCP tool entry at index ${idx}: missing string "name"`);
     }
-    const inputSchema = isObj(entry["inputSchema"]) ? entry["inputSchema"] : isObj(entry["parameters"]) ? entry["parameters"] : { type: "object", properties: {} };
+    const rawInputSchema = entry["inputSchema"] !== void 0 ? entry["inputSchema"] : entry["parameters"];
+    const inputSchema = rawInputSchema;
     return {
       name: entry["name"],
       ...typeof entry["description"] === "string" ? { description: entry["description"] } : {},
@@ -1289,7 +1366,7 @@ function diffBudgetLockfile(baseline, current) {
   };
 }
 function checkSchemaBudget(tools, policy = {}, baseline) {
-  const dialects = policy.targetDialects ?? ALL_DIALECTS;
+  const dialects = policy.targetDialects ?? DEFAULT_DIALECTS;
   const requireDescriptions = policy.requireDescriptions ?? true;
   const dialectIssues = tools.flatMap((t) => validateToolDialects(t, dialects, requireDescriptions));
   const measuredTools = tools.map((t) => {
@@ -1437,7 +1514,7 @@ function formatMarkdownPrReport(report) {
 function budgetReportToSarif(report, sourceFile = "mcp-tools.json") {
   const builder = new SarifBuilder({
     toolName: "mcp-schema-budget",
-    toolVersion: "0.1.1",
+    toolVersion: "0.1.2",
     informationUri: "https://github.com/vovanmix-oss/mcp-schema-budget"
   });
   for (const b of report.budgetViolations) {
@@ -1483,7 +1560,7 @@ function isObj(val) {
 var HELP = `mcp-schema-budget \u2014 Deterministic MCP tool-schema compatibility & token-budget CI gate
 
 Usage:
-  mcp-schema-budget check <tools.json> [--baseline <.mcp-budget.json>] [--max-total <tokens>] [--max-tool <tokens>] [--max-count <tools>] [--max-depth <depth>] [--max-growth-tokens <tokens>] [--max-growth-pct <pct>] [--dialects mcp-2026-core,anthropic-claude,openai-strict,google-gemini] [--format markdown|json|sarif|junit] [-o <out>]
+  mcp-schema-budget check <tools.json> [--baseline <.mcp-budget.json>] [--max-total <tokens>] [--max-tool <tokens>] [--max-count <tools>] [--max-depth <depth>] [--max-growth-tokens <tokens>] [--max-growth-pct <pct>] [--dialects mcp-2026-core,anthropic-claude,anthropic-strict,openai-strict,google-gemini,google-gemini-openapi] [--format markdown|json|sarif|junit] [-o <out>]
   mcp-schema-budget snapshot <tools.json> [-o .mcp-budget.json]
 `;
 var CHECK_VALUE_FLAGS = /* @__PURE__ */ new Set([

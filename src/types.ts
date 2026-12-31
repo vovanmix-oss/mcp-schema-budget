@@ -1,4 +1,10 @@
-export type ClientDialect = 'anthropic-claude' | 'openai-strict' | 'google-gemini' | 'mcp-2026-core';
+export type ClientDialect =
+  | 'mcp-2026-core'
+  | 'anthropic-claude'
+  | 'anthropic-strict'
+  | 'openai-strict'
+  | 'google-gemini'
+  | 'google-gemini-openapi';
 
 export interface McpToolDefinition {
   name: string;

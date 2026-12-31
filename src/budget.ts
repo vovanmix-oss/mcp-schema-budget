@@ -1,5 +1,5 @@
 import { fnv1a64Hex, SarifBuilder, sarifToJUnit, type JUnitTestSuites, type SarifLog } from 'ci-report-kit';
-import { ALL_DIALECTS, validateToolDialects } from './dialects.js';
+import { DEFAULT_DIALECTS, validateToolDialects } from './dialects.js';
 import { canonicalJsonStringify, measureToolTokens } from './tokenizer.js';
 import type {
   BudgetAuditReport,
@@ -35,11 +35,8 @@ export function extractToolsFromPayload(payload: unknown): McpToolDefinition[] {
     if (!isObj(entry) || typeof entry['name'] !== 'string') {
       throw new Error(`Invalid MCP tool entry at index ${idx}: missing string "name"`);
     }
-    const inputSchema = isObj(entry['inputSchema'])
-      ? entry['inputSchema']
-      : isObj(entry['parameters'])
-        ? entry['parameters']
-        : { type: 'object', properties: {} };
+    const rawInputSchema = entry['inputSchema'] !== undefined ? entry['inputSchema'] : entry['parameters'];
+    const inputSchema = rawInputSchema as Record<string, unknown>;
 
     return {
       name: entry['name'],
@@ -196,7 +193,7 @@ export function checkSchemaBudget(
   policy: BudgetPolicy = {},
   baseline?: BudgetLockfile,
 ): BudgetAuditReport {
-  const dialects = policy.targetDialects ?? ALL_DIALECTS;
+  const dialects = policy.targetDialects ?? DEFAULT_DIALECTS;
   const requireDescriptions = policy.requireDescriptions ?? true;
 
   const dialectIssues = tools.flatMap((t) => validateToolDialects(t, dialects, requireDescriptions));
@@ -363,7 +360,7 @@ export function formatMarkdownPrReport(report: BudgetAuditReport): string {
 export function budgetReportToSarif(report: BudgetAuditReport, sourceFile = 'mcp-tools.json'): SarifLog {
   const builder = new SarifBuilder({
     toolName: 'mcp-schema-budget',
-    toolVersion: '0.1.1',
+    toolVersion: '0.1.2',
     informationUri: 'https://github.com/vovanmix-oss/mcp-schema-budget',
   });
 

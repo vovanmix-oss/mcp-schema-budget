@@ -1,10 +1,25 @@
 import type { ClientDialect, DialectIssue, McpToolDefinition } from './types.js';
 
-export const ALL_DIALECTS: readonly ClientDialect[] = [
+export const DEFAULT_DIALECTS: readonly ClientDialect[] = [
   'mcp-2026-core',
   'anthropic-claude',
   'openai-strict',
   'google-gemini',
+];
+
+export const NON_STRICT_DIALECTS: readonly ClientDialect[] = [
+  'mcp-2026-core',
+  'anthropic-claude',
+  'google-gemini',
+];
+
+export const ALL_DIALECTS: readonly ClientDialect[] = [
+  'mcp-2026-core',
+  'anthropic-claude',
+  'anthropic-strict',
+  'openai-strict',
+  'google-gemini',
+  'google-gemini-openapi',
 ];
 
 const MCP_TOOL_NAME_RE = /^[A-Za-z0-9_.-]{1,128}$/;
@@ -22,6 +37,11 @@ const OPENAI_STRICT_FORBIDDEN_KEYWORDS = [
   'dependentRequired',
   'dependentSchemas',
   'patternProperties',
+  'propertyNames',
+  'unevaluatedProperties',
+  'minProperties',
+  'maxProperties',
+  'format',
   'minLength',
   'maxLength',
   'pattern',
@@ -33,6 +53,10 @@ const OPENAI_STRICT_FORBIDDEN_KEYWORDS = [
   'minItems',
   'maxItems',
   'uniqueItems',
+  'unevaluatedItems',
+  'contains',
+  'minContains',
+  'maxContains',
 ] as const;
 
 const ANTHROPIC_UNSUPPORTED_KEYWORDS = [
@@ -45,6 +69,21 @@ const ANTHROPIC_UNSUPPORTED_KEYWORDS = [
   'dependentRequired',
   'dependentSchemas',
   'patternProperties',
+  'propertyNames',
+  'unevaluatedProperties',
+  'minProperties',
+  'maxProperties',
+  'minimum',
+  'maximum',
+  'exclusiveMinimum',
+  'exclusiveMaximum',
+  'multipleOf',
+  'maxItems',
+  'uniqueItems',
+  'unevaluatedItems',
+  'contains',
+  'minContains',
+  'maxContains',
 ] as const;
 
 function hasJsonType(node: Record<string, unknown>, expected: string): boolean {
@@ -75,7 +114,7 @@ function resolveJsonPointer(root: Record<string, unknown>, pointer: string): Rec
 
 export function validateToolDialects(
   tool: McpToolDefinition,
-  dialects: readonly ClientDialect[] = ALL_DIALECTS,
+  dialects: readonly ClientDialect[] = DEFAULT_DIALECTS,
   requireDescriptions = true,
 ): DialectIssue[] {
   const issues: DialectIssue[] = [];
@@ -116,10 +155,12 @@ export function validateToolDialects(
     });
   }
 
-  if (enabledAll.has('anthropic-claude') && !ANTHROPIC_TOOL_NAME_RE.test(tool.name)) {
+  const hasAnthropic = enabledAll.has('anthropic-claude') || enabledAll.has('anthropic-strict');
+  const anthropicDialect: ClientDialect = enabledAll.has('anthropic-strict') ? 'anthropic-strict' : 'anthropic-claude';
+  if (hasAnthropic && !ANTHROPIC_TOOL_NAME_RE.test(tool.name)) {
     issues.push({
       ruleId: 'MSB402',
-      dialect: 'anthropic-claude',
+      dialect: anthropicDialect,
       severity: 'error',
       toolName: tool.name,
       schemaPath: '/name',
@@ -127,10 +168,12 @@ export function validateToolDialects(
     });
   }
 
-  if (enabledAll.has('google-gemini') && !GEMINI_TOOL_NAME_RE.test(tool.name)) {
+  const hasGemini = enabledAll.has('google-gemini') || enabledAll.has('google-gemini-openapi');
+  const geminiDialect: ClientDialect = enabledAll.has('google-gemini') ? 'google-gemini' : 'google-gemini-openapi';
+  if (hasGemini && !GEMINI_TOOL_NAME_RE.test(tool.name)) {
     issues.push({
       ruleId: 'MSB204',
-      dialect: 'google-gemini',
+      dialect: geminiDialect,
       severity: 'error',
       toolName: tool.name,
       schemaPath: '/name',
@@ -162,10 +205,10 @@ export function validateToolDialects(
     });
   }
 
-  if (enabledAll.has('anthropic-claude') || enabledAll.has('openai-strict')) {
+  if (hasAnthropic || enabledAll.has('openai-strict')) {
     for (const rootComb of ['oneOf', 'anyOf', 'allOf'] as const) {
       if (root[rootComb] !== undefined) {
-        const dialect: ClientDialect = enabledAll.has('anthropic-claude') ? 'anthropic-claude' : 'openai-strict';
+        const dialect: ClientDialect = hasAnthropic ? anthropicDialect : 'openai-strict';
         issues.push({
           ruleId: 'MSB005',
           dialect,
@@ -224,11 +267,13 @@ export function validateToolDialects(
           }
 
           const isLocalPointer = ref === '#' || ref.startsWith('#/');
+          const treeHasGemini = enabled.has('google-gemini') || enabled.has('google-gemini-openapi');
+          const treeGeminiDialect: ClientDialect = enabled.has('google-gemini') ? 'google-gemini' : 'google-gemini-openapi';
           if (!isLocalPointer) {
-            if (enabled.has('google-gemini') || enabled.has('mcp-2026-core')) {
+            if (treeHasGemini || enabled.has('mcp-2026-core')) {
               issues.push({
                 ruleId: 'MSB101',
-                dialect: enabled.has('google-gemini') ? 'google-gemini' : 'mcp-2026-core',
+                dialect: treeHasGemini ? treeGeminiDialect : 'mcp-2026-core',
                 severity: 'error',
                 toolName: tool.name,
                 schemaPath: `${path}/$ref`,
@@ -238,14 +283,14 @@ export function validateToolDialects(
             return;
           }
 
-          if (enabled.has('google-gemini')) {
+          if (enabled.has('google-gemini-openapi')) {
             issues.push({
               ruleId: 'MSB102',
-              dialect: 'google-gemini',
+              dialect: 'google-gemini-openapi',
               severity: 'error',
               toolName: tool.name,
               schemaPath: `${path}/$ref`,
-              message: `Gemini functionDeclarations.parameters rejects $ref ("${ref}"); inline definitions before registration`,
+              message: `Legacy Gemini OpenAPI functionDeclarations.parameters rejects $ref ("${ref}"); use parametersJsonSchema or inline definitions`,
             });
           }
 
@@ -281,12 +326,13 @@ export function validateToolDialects(
           visitingRefs.delete(ref);
         }
 
-        // 2. Gemini unsupported keywords
-        if (enabled.has('google-gemini')) {
+        // 2. Gemini unsupported keywords (modern parametersJsonSchema vs legacy OpenAPI parameters)
+        if (enabled.has('google-gemini') || enabled.has('google-gemini-openapi')) {
+          const gemD: ClientDialect = enabled.has('google-gemini') ? 'google-gemini' : 'google-gemini-openapi';
           if (node['patternProperties'] !== undefined) {
             issues.push({
               ruleId: 'MSB201',
-              dialect: 'google-gemini',
+              dialect: gemD,
               severity: 'error',
               toolName: tool.name,
               schemaPath: `${path}/patternProperties`,
@@ -296,21 +342,24 @@ export function validateToolDialects(
           if (Array.isArray(node['enum']) && node['enum'].length === 0) {
             issues.push({
               ruleId: 'MSB202',
-              dialect: 'google-gemini',
+              dialect: gemD,
               severity: 'error',
               toolName: tool.name,
               schemaPath: `${path}/enum`,
               message: 'Empty "enum" array is invalid in Gemini and OpenAI tool schemas',
             });
           }
-          if (isPlainObj(node['additionalProperties']) || node['additionalProperties'] === true) {
+          if (
+            enabled.has('google-gemini-openapi') &&
+            (isPlainObj(node['additionalProperties']) || node['additionalProperties'] === true)
+          ) {
             issues.push({
               ruleId: 'MSB203',
-              dialect: 'google-gemini',
+              dialect: 'google-gemini-openapi',
               severity: 'error',
               toolName: tool.name,
               schemaPath: `${path}/additionalProperties`,
-              message: 'Gemini tool schemas reject open or map-typed "additionalProperties" schemas',
+              message: 'Legacy Gemini OpenAPI parameters reject open or map-typed "additionalProperties" schemas',
             });
           }
         }
@@ -342,39 +391,62 @@ export function validateToolDialects(
           }
         }
 
-        // 4. Anthropic Claude strict schema rules
-        if (enabled.has('anthropic-claude')) {
+        // 4. Anthropic Claude schema rules (standard vs strict)
+        if (enabled.has('anthropic-claude') || enabled.has('anthropic-strict')) {
+          const anthD: ClientDialect = enabled.has('anthropic-strict') ? 'anthropic-strict' : 'anthropic-claude';
           for (const kw of ANTHROPIC_UNSUPPORTED_KEYWORDS) {
             if (node[kw] !== undefined) {
               if (depth === 1 && kw === 'oneOf') continue; // already reported by MSB005
               issues.push({
                 ruleId: 'MSB403',
-                dialect: 'anthropic-claude',
+                dialect: anthD,
                 severity: 'error',
                 toolName: tool.name,
                 schemaPath: `${path}/${kw}`,
-                message: `Anthropic Claude strict tool schemas reject keyword "${kw}"`,
+                message: `Anthropic Claude structured tool schemas reject keyword "${kw}"`,
               });
             }
+          }
+          if (typeof node['minItems'] === 'number' && node['minItems'] > 1) {
+            issues.push({
+              ruleId: 'MSB403',
+              dialect: anthD,
+              severity: 'error',
+              toolName: tool.name,
+              schemaPath: `${path}/minItems`,
+              message: `Anthropic Claude structured tool schemas only support "minItems" of 0 or 1 (found ${node['minItems']})`,
+            });
           }
           if (node['anyOf'] !== undefined && (node['type'] !== undefined || node['properties'] !== undefined)) {
             issues.push({
               ruleId: 'MSB404',
-              dialect: 'anthropic-claude',
+              dialect: anthD,
               severity: 'error',
               toolName: tool.name,
               schemaPath: `${path}/anyOf`,
               message: 'Anthropic Claude tool schemas reject combining "anyOf" with sibling "type" or "properties"',
             });
           }
-          if (node['additionalProperties'] === true || isPlainObj(node['additionalProperties'])) {
+          if (enabled.has('anthropic-strict')) {
+            const isObjHere = hasJsonType(node, 'object') || isPlainObj(node['properties']);
+            if (isObjHere && node['additionalProperties'] !== false) {
+              issues.push({
+                ruleId: 'MSB405',
+                dialect: 'anthropic-strict',
+                severity: 'error',
+                toolName: tool.name,
+                schemaPath: `${path}/additionalProperties`,
+                message: 'Anthropic Claude strict: true tool schemas require "additionalProperties: false" on every object node',
+              });
+            }
+          } else if (node['additionalProperties'] === true || isPlainObj(node['additionalProperties'])) {
             issues.push({
               ruleId: 'MSB405',
               dialect: 'anthropic-claude',
-              severity: 'error',
+              severity: 'warning',
               toolName: tool.name,
               schemaPath: `${path}/additionalProperties`,
-              message: 'Anthropic Claude strict tool schemas reject open or map-typed "additionalProperties" (must be false or omitted)',
+              message: 'Open or map-typed "additionalProperties" cannot be compiled in Anthropic Claude strict mode',
             });
           }
         }
@@ -456,14 +528,34 @@ export function validateToolDialects(
           const hasItems = node['items'] !== undefined;
           const hasPrefixItems = Array.isArray(node['prefixItems']) && node['prefixItems'].length > 0;
           if (!hasItems && !hasPrefixItems) {
-            issues.push({
-              ruleId: 'MSB008',
-              dialect: 'mcp-2026-core',
-              severity: 'error',
-              toolName: tool.name,
-              schemaPath: `${path}/items`,
-              message: 'Array schema is missing "items" (or non-empty "prefixItems"), which fails OpenAI and Gemini function compilers',
-            });
+            const strictArrayDialect: ClientDialect | undefined = enabled.has('openai-strict')
+              ? 'openai-strict'
+              : enabled.has('google-gemini')
+                ? 'google-gemini'
+                : enabled.has('google-gemini-openapi')
+                  ? 'google-gemini-openapi'
+                  : enabled.has('anthropic-strict')
+                    ? 'anthropic-strict'
+                    : undefined;
+            if (strictArrayDialect) {
+              issues.push({
+                ruleId: 'MSB008',
+                dialect: strictArrayDialect,
+                severity: 'error',
+                toolName: tool.name,
+                schemaPath: `${path}/items`,
+                message: 'Array schema is missing "items" (or non-empty "prefixItems"), which fails strict LLM function compilers',
+              });
+            } else if (enabled.has('mcp-2026-core')) {
+              issues.push({
+                ruleId: 'MSB008',
+                dialect: 'mcp-2026-core',
+                severity: 'warning',
+                toolName: tool.name,
+                schemaPath: `${path}/items`,
+                message: 'Array schema omits "items" (valid in JSON Schema 2020-12, but recommended for cross-client compatibility)',
+              });
+            }
           }
           if (isPlainObj(node['items'])) {
             walk(node['items'], `${path}/items`, depth + 1);
@@ -484,7 +576,7 @@ export function validateToolDialects(
         // 7. Combinator & conditional branches
         for (const comb of ['anyOf', 'oneOf', 'allOf'] as const) {
           if (Array.isArray(node[comb])) {
-            if (enabled.has('anthropic-claude') && depth > 5) {
+            if ((enabled.has('anthropic-claude') || enabled.has('anthropic-strict')) && depth > 5) {
               issues.push({
                 ruleId: 'MSB401',
                 dialect: 'anthropic-claude',

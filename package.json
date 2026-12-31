@@ -1,6 +1,6 @@
 {
   "name": "mcp-schema-budget",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Deterministic MCP tool-schema cross-client compatibility validator (Claude, OpenAI Strict, Gemini), Standard Schema v1 adapter, and context-token budget CI gate.",
   "license": "MIT",
   "author": "vovanmix",

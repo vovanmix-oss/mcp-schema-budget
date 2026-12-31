@@ -60,7 +60,7 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
     const ruleIds = report.dialectIssues.map((i) => i.ruleId);
     expect(ruleIds).toContain('MSB001'); // invalid MCP name (!)
     expect(ruleIds).toContain('MSB005'); // root oneOf
-    expect(ruleIds).toContain('MSB102'); // Gemini $ref
+    expect(ruleIds).not.toContain('MSB102'); // Modern Gemini parametersJsonSchema supports local $ref
     expect(ruleIds).toContain('MSB104'); // cyclic $ref
     expect(ruleIds).toContain('MSB008'); // array missing items
     expect(ruleIds).toContain('MSB201'); // Gemini patternProperties
@@ -112,12 +112,17 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
         },
       },
     };
-    const geminiCheck = checkSchemaBudget([geminiBad], { targetDialects: ['mcp-2026-core', 'google-gemini'] });
-    expect(geminiCheck.passed).toBe(false);
-    const gemRules = geminiCheck.dialectIssues.filter((d) => d.severity === 'error').map((d) => d.ruleId);
+    // Modern google-gemini (parametersJsonSchema) allows local $defs/$ref and map additionalProperties, while pure mcp-2026-core outputSchema untyped array is a non-blocking warning
+    const modernGeminiCheck = checkSchemaBudget([geminiBad], { targetDialects: ['mcp-2026-core', 'google-gemini'] });
+    expect(modernGeminiCheck.passed).toBe(true);
+    expect(modernGeminiCheck.dialectIssues.some((d) => d.ruleId === 'MSB008' && d.severity === 'warning')).toBe(true);
+
+    // Legacy google-gemini-openapi (FunctionDeclaration.parameters) rejects local $ref (MSB102) and map additionalProperties (MSB203)
+    const legacyGeminiCheck = checkSchemaBudget([geminiBad], { targetDialects: ['mcp-2026-core', 'google-gemini-openapi'] });
+    expect(legacyGeminiCheck.passed).toBe(false);
+    const gemRules = legacyGeminiCheck.dialectIssues.filter((d) => d.severity === 'error').map((d) => d.ruleId);
     expect(gemRules).toContain('MSB102');
     expect(gemRules).toContain('MSB203');
-    expect(gemRules).toContain('MSB008'); // from outputSchema
   });
 
   it('tracks key-order-invariant lockfile hashes, rejects StandardSchemaV1-only validators without jsonSchema, and handles circular objects cleanly', () => {
@@ -449,5 +454,116 @@ describe('mcp-schema-budget — cross-client dialect validation & token budgets'
     });
     expect((normalized['if'] as Record<string, unknown>)['additionalProperties']).toBe(false);
     expect((normalized['if'] as Record<string, unknown>)['required']).toEqual(['flag']);
+  });
+
+  it('normalizes Zod v4-style constrained/enum/$ref schemas for OpenAI strict, rejects z.record() maps, flags missing inputSchema (MSB003), and enforces complete OpenAI & Anthropic strict keywords', () => {
+    const zodV4Mock = {
+      '~standard': {
+        version: 1 as const,
+        vendor: 'zod',
+        jsonSchema: {
+          input: () => ({
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            type: 'object',
+            $defs: {
+              Tag: { type: 'string', minLength: 1, description: 'Tag label' },
+            },
+            properties: {
+              email: {
+                type: 'string',
+                minLength: 3,
+                format: 'email',
+                pattern: '^.+@.+$',
+              },
+              status: {
+                type: 'string',
+                enum: ['open', 'closed'],
+                description: 'Ticket state',
+              },
+              versionTag: {
+                const: 'v1',
+                description: 'Protocol constant',
+              },
+              primaryTag: {
+                $ref: '#/$defs/Tag',
+                description: 'Sibling description on $ref',
+              },
+            },
+            required: ['email'],
+          }),
+        },
+      },
+    };
+
+    const strictNormalizedTool = defineAuditedMcpTool({
+      name: 'create_ticket',
+      description: 'Create support ticket',
+      inputSchema: zodV4Mock,
+      strictOpenAi: true,
+    });
+
+    const fullAudit = checkSchemaBudget([strictNormalizedTool], {
+      targetDialects: ['mcp-2026-core', 'anthropic-strict', 'openai-strict', 'google-gemini'],
+    });
+    expect(fullAudit.passed).toBe(true);
+    expect(fullAudit.dialectIssues.filter((d) => d.severity === 'error')).toEqual([]);
+
+    const props = (strictNormalizedTool.inputSchema['properties'] as Record<string, Record<string, unknown>>);
+    expect(props['email']?.['format']).toBeUndefined();
+    expect(props['email']?.['minLength']).toBeUndefined();
+    expect(props['email']?.['pattern']).toBeUndefined();
+    expect(String(props['email']?.['description'])).toContain('format="email"');
+    expect(props['status']?.['type']).toEqual(['string', 'null']);
+    expect(props['status']?.['enum']).toEqual(['open', 'closed', null]);
+    expect(props['versionTag']?.['anyOf']).toBeDefined();
+    expect(props['primaryTag']?.['anyOf']).toEqual([{ $ref: '#/$defs/Tag' }, { type: 'null' }]);
+
+    // z.record() / map-typed additionalProperties throws explicit TypeError instead of silently destroying map keys
+    expect(() =>
+      normalizeSchemaForOpenAiStrict({
+        type: 'object',
+        properties: {
+          metadata: {
+            type: 'object',
+            propertyNames: { type: 'string' },
+            additionalProperties: { type: 'string' },
+          },
+        },
+      }),
+    ).toThrow(TypeError);
+
+    // Missing inputSchema in payload surfaces MSB003 instead of fabricating an empty schema
+    const missingSchemaTools = extractToolsFromPayload({ tools: [{ name: 'missing_schema', description: 'Broken' }] });
+    const missingReport = checkSchemaBudget(missingSchemaTools, { targetDialects: ['mcp-2026-core'] });
+    expect(missingReport.passed).toBe(false);
+    expect(missingReport.dialectIssues.map((d) => d.ruleId)).toContain('MSB003');
+
+    // Newly added OpenAI strict & Anthropic strict forbidden keywords
+    const kwCheck = checkSchemaBudget(
+      [
+        {
+          name: 'kw_violator',
+          description: 'Tests newly enforced vendor keywords',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              email: { type: 'string', format: 'email', description: 'Email' },
+              score: { type: 'number', minimum: 0, maximum: 100, description: 'Score' },
+              list: { type: 'array', items: { type: 'string' }, minItems: 2, contains: { type: 'string' }, description: 'List' },
+            },
+            required: ['email', 'score', 'list'],
+          },
+        },
+      ],
+      { targetDialects: ['openai-strict', 'anthropic-strict'] },
+    );
+    expect(kwCheck.passed).toBe(false);
+    const oaiPaths = kwCheck.dialectIssues.filter((i) => i.dialect === 'openai-strict').map((i) => i.schemaPath);
+    expect(oaiPaths).toContain('/inputSchema/properties/email/format');
+    expect(oaiPaths).toContain('/inputSchema/properties/list/contains');
+    const anthRules = kwCheck.dialectIssues.filter((i) => i.dialect === 'anthropic-strict');
+    expect(anthRules.some((i) => i.ruleId === 'MSB405')).toBe(true); // missing additionalProperties: false
+    expect(anthRules.some((i) => i.schemaPath === '/inputSchema/properties/score/minimum')).toBe(true);
+    expect(anthRules.some((i) => i.schemaPath === '/inputSchema/properties/list/minItems')).toBe(true);
   });
 });

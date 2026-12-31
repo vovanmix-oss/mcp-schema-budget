@@ -19,7 +19,7 @@ import type { BudgetLockfile, BudgetPolicy, ClientDialect } from './types.js';
 const HELP = `mcp-schema-budget — Deterministic MCP tool-schema compatibility & token-budget CI gate
 
 Usage:
-  mcp-schema-budget check <tools.json> [--baseline <.mcp-budget.json>] [--max-total <tokens>] [--max-tool <tokens>] [--max-count <tools>] [--max-depth <depth>] [--max-growth-tokens <tokens>] [--max-growth-pct <pct>] [--dialects mcp-2026-core,anthropic-claude,openai-strict,google-gemini] [--format markdown|json|sarif|junit] [-o <out>]
+  mcp-schema-budget check <tools.json> [--baseline <.mcp-budget.json>] [--max-total <tokens>] [--max-tool <tokens>] [--max-count <tools>] [--max-depth <depth>] [--max-growth-tokens <tokens>] [--max-growth-pct <pct>] [--dialects mcp-2026-core,anthropic-claude,anthropic-strict,openai-strict,google-gemini,google-gemini-openapi] [--format markdown|json|sarif|junit] [-o <out>]
   mcp-schema-budget snapshot <tools.json> [-o .mcp-budget.json]
 `;
 
