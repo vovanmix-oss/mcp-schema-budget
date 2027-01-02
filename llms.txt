@@ -1,6 +1,6 @@
 # mcp-schema-budget
 
-Deterministic MCP tool-schema compatibility & token-budget CI gate across Claude, OpenAI strict, Gemini, and MCP 2026 core dialects.
+Deterministic MCP tool-schema compatibility validator, AST-level JSON Schema token compactor, and sticky PR token-budget CI gate across Claude, OpenAI strict, Gemini, and MCP 2026 core dialects.
 
 ## Install
 `npm install -D mcp-schema-budget` (or `npx mcp-schema-budget check tools.json --format json`)
@@ -8,8 +8,15 @@ Deterministic MCP tool-schema compatibility & token-budget CI gate across Claude
 ## CLI
 - `mcp-schema-budget check <tools.json> [--stdio "<cmd>"] [--url <mcp-url>] [--baseline <.mcp-budget.json>] [--max-total <tokens>] [--max-tool <tokens>] [--max-count <n>] [--max-depth <n>] [--max-growth-tokens <n>] [--max-growth-pct <pct>] [--dialects mcp-2026-core,anthropic-claude,anthropic-strict,openai-strict,google-gemini,google-gemini-openapi] [--format markdown|json|sarif|junit] [-o <out>]`
 - `mcp-schema-budget snapshot <tools.json> [--stdio "<cmd>"] [--url <mcp-url>] [-o .mcp-budget.json]`
+- `mcp-schema-budget optimize <tools.json> [--stdio "<cmd>"] [--url <mcp-url>] [--target-tokens <tokens>] [--max-desc-chars <chars>] [--strip-defaults] [--strip-output-schemas] [--dialects ...] [--json] [-o optimized-tools.json]`
+- `mcp-schema-budget diff <base.json> <head.json> [--max-growth-tokens <n>] [--max-growth-pct <pct>] [--max-total <n>] [--dialects ...] [--format markdown|json] [-o pr-comment.md]`
+
+## Key Programmatic APIs
+- `checkSchemaBudget(tools, policy, baseline?)` / `createBudgetLockfile(tools)`
+- `optimizeToolSchemas(tools, options?)` — AST-level JSON Schema token compactor (strips `$schema`, `$id`, `title`, `examples`, false flags, single-use/unused `$defs`, single-branch `allOf`/`anyOf`/`oneOf`, and progressively tightens descriptions toward `targetTotalTokens` with zero new dialect errors)
+- `diffToolSchemaBudgets(base, head, options?)` / `formatStickyPrDiffMarkdown(report)` — sticky PR comment diff engine (`<!-- vovanmix-oss:mcp-schema-budget-diff -->`)
 
 ## Exit Codes
-- `0`: Schema budget and dialect compatibility checks passed.
-- `1`: Budget or dialect compatibility violation detected.
+- `0`: Schema budget, optimization target, or diff gate passed.
+- `1`: Budget, target-tokens, or dialect compatibility violation detected.
 - `2`: Usage, input, or introspection error.

@@ -16,13 +16,20 @@ import {
 } from './budget.js';
 import { ALL_DIALECTS } from './dialects.js';
 import { introspectHttpMcpTools, introspectStdioMcpTools } from './introspect.js';
+import {
+  diffToolSchemaBudgets,
+  formatStickyPrDiffMarkdown,
+  optimizeToolSchemas,
+} from './optimizer.js';
 import type { BudgetLockfile, BudgetPolicy, ClientDialect } from './types.js';
 
-const HELP = `mcp-schema-budget v${MCP_SCHEMA_BUDGET_VERSION} — Deterministic MCP tool-schema compatibility & token-budget CI gate
+const HELP = `mcp-schema-budget v${MCP_SCHEMA_BUDGET_VERSION} — Deterministic MCP tool-schema compatibility, AST token optimizer & token-budget CI gate
 
 Usage:
   mcp-schema-budget check [<tools.json>] [--stdio "<cmd>" | --url <mcp-url>] [--baseline <.mcp-budget.json>] [--max-total <tokens>] [--max-tool <tokens>] [--max-count <tools>] [--max-depth <depth>] [--max-growth-tokens <tokens>] [--max-growth-pct <pct>] [--dialects mcp-2026-core,anthropic-claude,anthropic-strict,openai-strict,google-gemini,google-gemini-openapi] [--format markdown|json|sarif|junit] [--json] [-o <out>]
   mcp-schema-budget snapshot [<tools.json>] [--stdio "<cmd>" | --url <mcp-url>] [--json] [-o .mcp-budget.json]
+  mcp-schema-budget optimize [<tools.json>] [--stdio "<cmd>" | --url <mcp-url>] [--target-tokens <tokens>] [--max-desc-chars <chars>] [--strip-defaults] [--strip-output-schemas] [--dialects ...] [--json] [-o <optimized-tools.json>]
+  mcp-schema-budget diff <base.json> <head.json> [--max-growth-tokens <tokens>] [--max-growth-pct <pct>] [--max-total <tokens>] [--dialects ...] [--format markdown|json] [--json] [-o <diff.out>]
 `;
 
 const CHECK_VALUE_FLAGS = new Set([
@@ -41,7 +48,25 @@ const CHECK_VALUE_FLAGS = new Set([
   '--url',
 ]);
 const SNAPSHOT_VALUE_FLAGS = new Set(['-o', '--output', '--stdio', '--url']);
-const BOOLEAN_FLAGS = new Set(['--json']);
+const OPTIMIZE_VALUE_FLAGS = new Set([
+  '-o',
+  '--output',
+  '--stdio',
+  '--url',
+  '--target-tokens',
+  '--max-desc-chars',
+  '--dialects',
+]);
+const DIFF_VALUE_FLAGS = new Set([
+  '-o',
+  '--output',
+  '--max-growth-tokens',
+  '--max-growth-pct',
+  '--max-total',
+  '--dialects',
+  '--format',
+]);
+const BOOLEAN_FLAGS = new Set(['--json', '--strip-defaults', '--strip-output-schemas']);
 
 const VALID_FORMATS = new Set(['markdown', 'json', 'sarif', 'junit']);
 const VALID_DIALECTS = new Set<string>(ALL_DIALECTS);
@@ -120,6 +145,23 @@ function parseNonNegativeFloat(raw: string, flagName: string): number {
   return n;
 }
 
+function parseDialectsFlag(dialectsRaw: string | undefined): ClientDialect[] | undefined {
+  if (dialectsRaw === undefined) return undefined;
+  const parsedDialects = dialectsRaw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parsedDialects.length === 0) {
+    throw new Error('--dialects requires at least one dialect name');
+  }
+  for (const d of parsedDialects) {
+    if (!VALID_DIALECTS.has(d)) {
+      throw new Error(`Unknown dialect "${d}"; expected one of: ${ALL_DIALECTS.join(', ')}`);
+    }
+  }
+  return parsedDialects as ClientDialect[];
+}
+
 export async function runCli(argv: string[]): Promise<number> {
   if (argv.includes('--version') || argv.includes('-v')) {
     process.stdout.write(`${MCP_SCHEMA_BUDGET_VERSION}\n`);
@@ -134,11 +176,52 @@ export async function runCli(argv: string[]): Promise<number> {
   const jsonRequested = wantsJsonFromArgv(argv);
 
   try {
-    if (cmd !== 'check' && cmd !== 'snapshot') {
+    if (cmd === 'diff') {
+      const { positional, flags, boolFlags } = parseCommandArgs(argv.slice(1), DIFF_VALUE_FLAGS);
+      if (positional.length !== 2) {
+        throw new Error('diff requires exactly two positional files: <base.json> <head.json>');
+      }
+      const [baseFile, headFile] = positional as [string, string];
+      const baseJson = JSON.parse(await readFile(baseFile, 'utf8')) as unknown;
+      const headJson = JSON.parse(await readFile(headFile, 'utf8')) as unknown;
+      const maxGrowthTokens = flags.get('--max-growth-tokens');
+      const maxGrowthPct = flags.get('--max-growth-pct');
+      const maxTotal = flags.get('--max-total');
+      const targetDialects = parseDialectsFlag(flags.get('--dialects'));
+      const format = flags.get('--format') ?? (boolFlags.has('--json') ? 'json' : 'markdown');
+      if (format !== 'markdown' && format !== 'json') {
+        throw new Error(`Invalid diff --format "${format}"; expected markdown or json`);
+      }
+
+      const diffReport = diffToolSchemaBudgets(baseJson, headJson, {
+        ...(maxGrowthTokens !== undefined
+          ? { maxGrowthTokens: parseNonNegativeInt(maxGrowthTokens, '--max-growth-tokens') }
+          : {}),
+        ...(maxGrowthPct !== undefined
+          ? { maxGrowthPercent: parseNonNegativeFloat(maxGrowthPct, '--max-growth-pct') }
+          : {}),
+        ...(maxTotal !== undefined ? { maxTotalTokens: parseNonNegativeInt(maxTotal, '--max-total') } : {}),
+        ...(targetDialects ? { targetDialects } : {}),
+      });
+
+      const rendered =
+        format === 'json' ? JSON.stringify(diffReport, null, 2) + '\n' : formatStickyPrDiffMarkdown(diffReport);
+      const outPath = flags.get('-o') ?? flags.get('--output');
+      if (outPath) {
+        await mkdir(dirname(resolve(outPath)), { recursive: true });
+        await writeFile(outPath, rendered, 'utf8');
+      } else {
+        process.stdout.write(rendered);
+      }
+      return diffReport.passed ? 0 : 1;
+    }
+
+    if (cmd !== 'check' && cmd !== 'snapshot' && cmd !== 'optimize') {
       throw new Error(`Unknown command "${String(cmd)}". Run with --help for usage.`);
     }
 
-    const allowedFlags = cmd === 'check' ? CHECK_VALUE_FLAGS : SNAPSHOT_VALUE_FLAGS;
+    const allowedFlags =
+      cmd === 'check' ? CHECK_VALUE_FLAGS : cmd === 'optimize' ? OPTIMIZE_VALUE_FLAGS : SNAPSHOT_VALUE_FLAGS;
     const { positional, flags, boolFlags } = parseCommandArgs(argv.slice(1), allowedFlags);
     if (positional.length > 1) {
       throw new Error(`Unexpected extra positional argument "${positional[1]}"`);
@@ -162,6 +245,42 @@ export async function runCli(argv: string[]): Promise<number> {
         ? await introspectHttpMcpTools(httpUrl)
         : extractToolsFromPayload(JSON.parse(await readFile(fileTarget!, 'utf8')));
     const outPath = flags.get('-o') ?? flags.get('--output');
+
+    if (cmd === 'optimize') {
+      const targetTokensRaw = flags.get('--target-tokens');
+      const maxDescRaw = flags.get('--max-desc-chars');
+      const targetDialects = parseDialectsFlag(flags.get('--dialects'));
+      const optReport = optimizeToolSchemas(tools, {
+        ...(targetTokensRaw !== undefined
+          ? { targetTotalTokens: parseNonNegativeInt(targetTokensRaw, '--target-tokens') }
+          : {}),
+        ...(maxDescRaw !== undefined
+          ? { maxDescriptionChars: parseNonNegativeInt(maxDescRaw, '--max-desc-chars') }
+          : {}),
+        stripDefaults: boolFlags.has('--strip-defaults'),
+        stripOutputSchemas: boolFlags.has('--strip-output-schemas'),
+        ...(targetDialects ? { targetDialects } : {}),
+      });
+
+      const payloadJson = JSON.stringify({ tools: optReport.tools }, null, 2) + '\n';
+      if (outPath) {
+        await mkdir(dirname(resolve(outPath)), { recursive: true });
+        await writeFile(outPath, payloadJson, 'utf8');
+        if (boolFlags.has('--json')) {
+          const { tools: _omitted, ...summary } = optReport;
+          process.stdout.write(JSON.stringify({ ...summary, output: resolve(outPath) }, null, 2) + '\n');
+        } else {
+          process.stdout.write(
+            `Optimized ${optReport.tools.length} MCP tools: ${optReport.beforeTotalTokens} -> ${optReport.afterTotalTokens} tokens (-${optReport.savedTokens} tokens, -${optReport.savedPercent}%) -> ${outPath}\n`,
+          );
+        }
+      } else if (boolFlags.has('--json')) {
+        process.stdout.write(JSON.stringify(optReport, null, 2) + '\n');
+      } else {
+        process.stdout.write(payloadJson);
+      }
+      return optReport.targetTokensMet ? 0 : 1;
+    }
 
     if (cmd === 'snapshot') {
       const lock = createBudgetLockfile(tools);
@@ -201,22 +320,8 @@ export async function runCli(argv: string[]): Promise<number> {
     const maxGrowthPct = flags.get('--max-growth-pct');
     if (maxGrowthPct !== undefined) policy.maxGrowthPercent = parseNonNegativeFloat(maxGrowthPct, '--max-growth-pct');
 
-    const dialectsRaw = flags.get('--dialects');
-    if (dialectsRaw !== undefined) {
-      const parsedDialects = dialectsRaw
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (parsedDialects.length === 0) {
-        throw new Error('--dialects requires at least one dialect name');
-      }
-      for (const d of parsedDialects) {
-        if (!VALID_DIALECTS.has(d)) {
-          throw new Error(`Unknown dialect "${d}"; expected one of: ${ALL_DIALECTS.join(', ')}`);
-        }
-      }
-      policy.targetDialects = parsedDialects as ClientDialect[];
-    }
+    const parsedDialects = parseDialectsFlag(flags.get('--dialects'));
+    if (parsedDialects) policy.targetDialects = parsedDialects;
 
     const format = flags.get('--format') ?? (boolFlags.has('--json') ? 'json' : 'markdown');
     if (!VALID_FORMATS.has(format)) {

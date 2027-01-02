@@ -1783,12 +1783,454 @@ async function introspectHttpMcpTools(url, timeoutMs = 15e3) {
   return extractToolsFromPayload(parsedJson);
 }
 
+// src/optimizer.ts
+var PURE_METADATA_KEYS = /* @__PURE__ */ new Set([
+  "$schema",
+  "$id",
+  "$comment",
+  "examples",
+  "example",
+  "externalDocs"
+]);
+var FALSE_DEFAULT_ANNOTATION_KEYS = /* @__PURE__ */ new Set([
+  "deprecated",
+  "readOnly",
+  "writeOnly",
+  "nullable"
+]);
+function isPlainObject(v) {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+function deepCloneJson(val) {
+  return JSON.parse(JSON.stringify(val));
+}
+function cleanDescriptionText(raw, maxChars) {
+  let text = raw.replace(/```[\s\S]*?```/g, " ").replace(/^\s*#+\s*/gm, "").replace(/\s+/g, " ").trim();
+  text = text.replace(/^(?:Use this (?:tool|parameter|field|property) to|This (?:tool|parameter|field|property) (?:is used to|allows you to|will))\s+/i, "").trim();
+  if (text.length > 0 && /^[a-z]/.test(text)) {
+    text = text[0].toUpperCase() + text.slice(1);
+  }
+  if (maxChars !== void 0 && maxChars > 0 && text.length > maxChars) {
+    return truncateAtBoundary(text, maxChars);
+  }
+  return text;
+}
+function truncateAtBoundary(text, maxChars) {
+  if (text.length <= maxChars) return text;
+  const firstSentenceEnd = text.search(/[.!?](?:\s|$)/);
+  if (firstSentenceEnd >= 8 && firstSentenceEnd + 1 <= maxChars) {
+    return text.slice(0, firstSentenceEnd + 1).trim();
+  }
+  const slice = text.slice(0, maxChars);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(maxChars * 0.6) ? slice.slice(0, lastSpace) : slice;
+  return cut.replace(/[,;:\s]+$/, "").trim();
+}
+function countLocalRefUsages(root) {
+  const counts = /* @__PURE__ */ new Map();
+  const walk = (node) => {
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (!isPlainObject(node)) return;
+    if (typeof node["$ref"] === "string") {
+      const ref = node["$ref"];
+      counts.set(ref, (counts.get(ref) ?? 0) + 1);
+    }
+    for (const val of Object.values(node)) {
+      walk(val);
+    }
+  };
+  walk(root);
+  return counts;
+}
+function containsSelfOrNestedRef(node, targetRef) {
+  if (Array.isArray(node)) {
+    return node.some((item) => containsSelfOrNestedRef(item, targetRef));
+  }
+  if (!isPlainObject(node)) return false;
+  if (node["$ref"] === targetRef) return true;
+  return Object.values(node).some((v) => containsSelfOrNestedRef(v, targetRef));
+}
+function compactSchemaAst(rootInput, options, actions) {
+  const root = deepCloneJson(rootInput);
+  const defMaps = [];
+  if (isPlainObject(root["$defs"])) {
+    defMaps.push({ bucketKey: "$defs", prefix: "#/$defs/", map: root["$defs"] });
+  }
+  if (isPlainObject(root["definitions"])) {
+    defMaps.push({ bucketKey: "definitions", prefix: "#/definitions/", map: root["definitions"] });
+  }
+  const refCounts = countLocalRefUsages(root);
+  const inlineableDefs = /* @__PURE__ */ new Map();
+  for (const { prefix, map } of defMaps) {
+    for (const [defName, defSchema] of Object.entries(map)) {
+      const pointer = `${prefix}${defName.replace(/~/g, "~0").replace(/\//g, "~1")}`;
+      const uses = refCounts.get(pointer) ?? 0;
+      if (uses === 1 && isPlainObject(defSchema) && !containsSelfOrNestedRef(defSchema, pointer)) {
+        inlineableDefs.set(pointer, defSchema);
+      }
+    }
+  }
+  const isStrippedKey = (k, v) => v === void 0 || PURE_METADATA_KEYS.has(k) || k.startsWith("x-") || k === "title" && typeof v === "string" || FALSE_DEFAULT_ANNOTATION_KEYS.has(k) && v === false || k === "default" && options.stripDefaults;
+  const transformNode = (node, isRoot) => {
+    if (typeof node["$ref"] === "string" && inlineableDefs.has(node["$ref"])) {
+      const target = deepCloneJson(inlineableDefs.get(node["$ref"]));
+      if (typeof node["description"] === "string" && node["description"].trim() && !target["description"]) {
+        target["description"] = node["description"];
+      }
+      actions.add("inline-single-use-$defs");
+      return transformNode(target, isRoot);
+    }
+    const out = {};
+    for (const [key, val] of Object.entries(node)) {
+      if (val === void 0) continue;
+      if (PURE_METADATA_KEYS.has(key) || key.startsWith("x-")) {
+        actions.add("strip-metadata-annotations");
+        continue;
+      }
+      if (key === "title" && typeof val === "string") {
+        actions.add("strip-redundant-titles");
+        continue;
+      }
+      if (FALSE_DEFAULT_ANNOTATION_KEYS.has(key) && val === false) {
+        actions.add("strip-false-flags");
+        continue;
+      }
+      if (key === "default" && options.stripDefaults) {
+        actions.add("strip-defaults");
+        continue;
+      }
+      if (key === "description" && typeof val === "string") {
+        const cleaned = cleanDescriptionText(val, options.maxDescriptionChars);
+        if (cleaned.length === 0) {
+          actions.add("strip-empty-descriptions");
+          continue;
+        }
+        if (cleaned !== val) {
+          actions.add("compact-descriptions");
+        }
+        out[key] = cleaned;
+        continue;
+      }
+      if (key === "required" && Array.isArray(val)) {
+        const deduped = Array.from(new Set(val.filter((x) => typeof x === "string")));
+        if (deduped.length === 0) {
+          actions.add("strip-empty-required");
+          continue;
+        }
+        if (deduped.length !== val.length) {
+          actions.add("dedupe-required");
+        }
+        out[key] = deduped;
+        continue;
+      }
+      if ((key === "properties" || key === "patternProperties" || key === "dependentSchemas") && isPlainObject(val)) {
+        const nextMap = {};
+        for (const [pKey, pVal] of Object.entries(val)) {
+          nextMap[pKey] = isPlainObject(pVal) ? transformNode(pVal, false) : pVal;
+        }
+        out[key] = nextMap;
+        continue;
+      }
+      if ((key === "$defs" || key === "definitions") && isPlainObject(val)) {
+        out[key] = val;
+        continue;
+      }
+      if ((key === "anyOf" || key === "oneOf" || key === "allOf") && Array.isArray(val)) {
+        const nextBranches = val.map((b) => isPlainObject(b) ? transformNode(b, false) : b);
+        const seenCanon = /* @__PURE__ */ new Set();
+        const uniqueBranches = [];
+        for (const b of nextBranches) {
+          const canon = canonicalJsonStringify(b);
+          if (!seenCanon.has(canon)) {
+            seenCanon.add(canon);
+            uniqueBranches.push(b);
+          } else {
+            actions.add("dedupe-union-branches");
+          }
+        }
+        const remainingSemanticSiblings = Object.keys(node).filter(
+          (k) => k !== key && k !== "description" && !isStrippedKey(k, node[k])
+        );
+        if (uniqueBranches.length === 1 && isPlainObject(uniqueBranches[0]) && remainingSemanticSiblings.length === 0) {
+          const unwrapped = { ...uniqueBranches[0] };
+          if (typeof node["description"] === "string" && node["description"].trim() && !unwrapped["description"]) {
+            const cleanedDesc = cleanDescriptionText(node["description"], options.maxDescriptionChars);
+            if (cleanedDesc) unwrapped["description"] = cleanedDesc;
+          }
+          actions.add(`unwrap-single-${key}`);
+          return unwrapped;
+        }
+        out[key] = uniqueBranches;
+        continue;
+      }
+      if (key === "items") {
+        if (isPlainObject(val)) {
+          out[key] = transformNode(val, false);
+        } else if (Array.isArray(val)) {
+          out[key] = val.map((item) => isPlainObject(item) ? transformNode(item, false) : item);
+        } else {
+          out[key] = val;
+        }
+        continue;
+      }
+      if (key === "prefixItems" && Array.isArray(val)) {
+        out[key] = val.map((item) => isPlainObject(item) ? transformNode(item, false) : item);
+        continue;
+      }
+      if (isPlainObject(val)) {
+        out[key] = transformNode(val, false);
+      } else {
+        out[key] = val;
+      }
+    }
+    return out;
+  };
+  const transformedRoot = transformNode(root, true);
+  for (const bucketKey of ["$defs", "definitions"]) {
+    if (isPlainObject(transformedRoot[bucketKey])) {
+      const prefix = bucketKey === "$defs" ? "#/$defs/" : "#/definitions/";
+      const rawDefs = transformedRoot[bucketKey];
+      const cleanedDefs = {};
+      for (const [dName, dVal] of Object.entries(rawDefs)) {
+        cleanedDefs[dName] = isPlainObject(dVal) ? transformNode(dVal, false) : dVal;
+      }
+      const remainingRefs = countLocalRefUsages({ ...transformedRoot, [bucketKey]: cleanedDefs });
+      const keptDefs = {};
+      for (const [dName, dVal] of Object.entries(cleanedDefs)) {
+        const pointer = `${prefix}${dName.replace(/~/g, "~0").replace(/\//g, "~1")}`;
+        if ((remainingRefs.get(pointer) ?? 0) > 0) {
+          keptDefs[dName] = dVal;
+        } else {
+          actions.add("prune-unused-$defs");
+        }
+      }
+      if (Object.keys(keptDefs).length === 0) {
+        delete transformedRoot[bucketKey];
+        actions.add("prune-unused-$defs");
+      } else {
+        transformedRoot[bucketKey] = keptDefs;
+      }
+    }
+  }
+  return transformedRoot;
+}
+function tightenDescriptionsInPlace(tool, capChars) {
+  if (typeof tool.description === "string" && tool.description.length > capChars) {
+    tool.description = truncateAtBoundary(tool.description, capChars);
+  }
+  const walk = (node) => {
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (!isPlainObject(node)) return;
+    if (typeof node["description"] === "string" && node["description"].length > capChars) {
+      node["description"] = truncateAtBoundary(node["description"], capChars);
+    }
+    for (const val of Object.values(node)) {
+      walk(val);
+    }
+  };
+  walk(tool.inputSchema);
+  if (tool.outputSchema) walk(tool.outputSchema);
+}
+function optimizeToolSchemas(tools, options = {}) {
+  const dialects = options.targetDialects ?? DEFAULT_DIALECTS;
+  const stripDefaults = options.stripDefaults ?? false;
+  const stripOutputSchemas = options.stripOutputSchemas ?? false;
+  const beforeBreakdowns = tools.map((t) => measureToolTokens(t));
+  const beforeTotalTokens = beforeBreakdowns.reduce((s, b) => s + b.totalTokens, 0);
+  const dialectErrorsBefore = tools.flatMap((t) => validateToolDialects(t, dialects, false)).filter((d) => d.severity === "error").length;
+  const actionSets = [];
+  const optimizedTools = tools.map((orig) => {
+    const actions = /* @__PURE__ */ new Set();
+    actionSets.push(actions);
+    const cloned = deepCloneJson(orig);
+    if (typeof cloned.description === "string") {
+      const cleaned = cleanDescriptionText(cloned.description, options.maxDescriptionChars);
+      if (cleaned !== cloned.description) {
+        actions.add("compact-tool-description");
+      }
+      if (cleaned.length > 0) {
+        cloned.description = cleaned;
+      } else {
+        delete cloned.description;
+      }
+    }
+    if (isPlainObject(cloned.inputSchema)) {
+      cloned.inputSchema = compactSchemaAst(
+        cloned.inputSchema,
+        { maxDescriptionChars: options.maxDescriptionChars, stripDefaults },
+        actions
+      );
+    }
+    if (cloned.outputSchema) {
+      if (stripOutputSchemas) {
+        delete cloned.outputSchema;
+        actions.add("strip-output-schema");
+      } else if (isPlainObject(cloned.outputSchema)) {
+        cloned.outputSchema = compactSchemaAst(
+          cloned.outputSchema,
+          { maxDescriptionChars: options.maxDescriptionChars, stripDefaults },
+          actions
+        );
+      }
+    }
+    const origErrs = validateToolDialects(orig, dialects, false).filter((d) => d.severity === "error").length;
+    const nextErrs = validateToolDialects(cloned, dialects, false).filter((d) => d.severity === "error").length;
+    if (nextErrs > origErrs) {
+      actions.clear();
+      return deepCloneJson(orig);
+    }
+    return cloned;
+  });
+  if (options.targetTotalTokens !== void 0) {
+    const caps = [140, 96, 64, 40, 24];
+    for (const cap of caps) {
+      const currentTotal = optimizedTools.reduce((s, t) => s + measureToolTokens(t).totalTokens, 0);
+      if (currentTotal <= options.targetTotalTokens) break;
+      for (let i = 0; i < optimizedTools.length; i++) {
+        tightenDescriptionsInPlace(optimizedTools[i], cap);
+        actionSets[i].add("target-budget-description-tightening");
+      }
+    }
+  }
+  const afterBreakdowns = optimizedTools.map((t) => measureToolTokens(t));
+  const afterTotalTokens = afterBreakdowns.reduce((s, b) => s + b.totalTokens, 0);
+  const savedTokens = Math.max(0, beforeTotalTokens - afterTotalTokens);
+  const savedPercent = beforeTotalTokens > 0 ? Number((savedTokens / beforeTotalTokens * 100).toFixed(2)) : 0;
+  const dialectErrorsAfter = optimizedTools.flatMap((t) => validateToolDialects(t, dialects, false)).filter((d) => d.severity === "error").length;
+  const perTool = optimizedTools.map((t, idx) => {
+    const before = beforeBreakdowns[idx].totalTokens;
+    const after = afterBreakdowns[idx].totalTokens;
+    return {
+      name: t.name,
+      beforeTokens: before,
+      afterTokens: after,
+      savedTokens: Math.max(0, before - after),
+      actions: Array.from(actionSets[idx]).sort()
+    };
+  });
+  return {
+    tools: optimizedTools,
+    beforeTotalTokens,
+    afterTotalTokens,
+    savedTokens,
+    savedPercent,
+    ...options.targetTotalTokens !== void 0 ? { targetTotalTokens: options.targetTotalTokens } : {},
+    targetTokensMet: options.targetTotalTokens === void 0 ? true : afterTotalTokens <= options.targetTotalTokens,
+    dialectErrorsBefore,
+    dialectErrorsAfter,
+    perTool
+  };
+}
+function coerceToLockfileAndTools(input) {
+  if (isPlainObject(input) && input["version"] === 1 && isPlainObject(input["tools"])) {
+    return { lockfile: validateBudgetLockfile(input) };
+  }
+  const tools = extractToolsFromPayload(input);
+  return { lockfile: createBudgetLockfile(tools), tools };
+}
+function diffToolSchemaBudgets(baseInput, headInput, options = {}) {
+  const base = coerceToLockfileAndTools(baseInput);
+  const head = coerceToLockfileAndTools(headInput);
+  const diff = diffBudgetLockfile(base.lockfile, head.lockfile);
+  const dialects = options.targetDialects ?? DEFAULT_DIALECTS;
+  const dialectErrors = head.tools ? head.tools.flatMap((t) => validateToolDialects(t, dialects, false)).filter((d) => d.severity === "error") : [];
+  const violations = [];
+  if (options.maxTotalTokens !== void 0 && diff.afterTotalTokens > options.maxTotalTokens) {
+    violations.push(
+      `Head total schema footprint (${diff.afterTotalTokens} tokens) exceeds maxTotalTokens (${options.maxTotalTokens}).`
+    );
+  }
+  if (options.maxGrowthTokens !== void 0 && diff.deltaTokens > options.maxGrowthTokens) {
+    violations.push(
+      `Schema token growth (+${diff.deltaTokens} tokens) exceeds maxGrowthTokens (+${options.maxGrowthTokens}).`
+    );
+  }
+  if (options.maxGrowthPercent !== void 0 && diff.deltaPercent !== null && diff.deltaPercent > options.maxGrowthPercent) {
+    violations.push(
+      `Schema token growth (+${diff.deltaPercent}%) exceeds maxGrowthPercent (+${options.maxGrowthPercent}%).`
+    );
+  }
+  if (dialectErrors.length > 0) {
+    violations.push(`Head schemas contain ${dialectErrors.length} cross-client dialect error(s).`);
+  }
+  let addedCount = 0;
+  let removedCount = 0;
+  let modifiedCount = 0;
+  let unchangedCount = 0;
+  for (const e of diff.entries) {
+    if (e.status === "added") addedCount++;
+    else if (e.status === "removed") removedCount++;
+    else if (e.status === "modified") modifiedCount++;
+    else unchangedCount++;
+  }
+  return {
+    passed: violations.length === 0,
+    beforeTotalTokens: diff.beforeTotalTokens,
+    afterTotalTokens: diff.afterTotalTokens,
+    deltaTokens: diff.deltaTokens,
+    deltaPercent: diff.deltaPercent,
+    beforeToolCount: base.lockfile.toolCount,
+    afterToolCount: head.lockfile.toolCount,
+    addedCount,
+    removedCount,
+    modifiedCount,
+    unchangedCount,
+    entries: diff.entries,
+    dialectErrors,
+    violations
+  };
+}
+function escapeMdCell(raw) {
+  return raw.replace(/\r?\n/g, " ").replace(/\|/g, "\\|").replace(/`/g, "'");
+}
+function formatStickyPrDiffMarkdown(report) {
+  const sign = report.deltaTokens > 0 ? "+" : "";
+  const pct = report.deltaPercent !== null ? ` (${sign}${report.deltaPercent}%)` : "";
+  const badge = report.passed ? "PASSED" : "FAILED";
+  const lines = [
+    "<!-- vovanmix-oss:mcp-schema-budget-diff -->",
+    `## MCP Schema Token Delta \u2014 ${badge}`,
+    "",
+    `- **Context footprint:** ${report.beforeTotalTokens} -> **${report.afterTotalTokens} tokens** (**${sign}${report.deltaTokens} tokens**${pct})`,
+    `- **Tools:** ${report.beforeToolCount} -> ${report.afterToolCount} (+${report.addedCount} added, ~${report.modifiedCount} modified, -${report.removedCount} removed, =${report.unchangedCount} unchanged)`
+  ];
+  const changed = [...report.entries].filter((e) => e.status !== "unchanged").sort((a, b) => Math.abs(b.deltaTokens) - Math.abs(a.deltaTokens));
+  if (changed.length > 0) {
+    lines.push("", "| Tool | Status | Before | After | Delta |");
+    lines.push("|---|---|---:|---:|---:|");
+    for (const e of changed) {
+      const dSign = e.deltaTokens > 0 ? "+" : "";
+      const dPct = e.deltaPercent !== null ? ` (${dSign}${e.deltaPercent}%)` : "";
+      lines.push(
+        `| \`${escapeMdCell(e.name)}\` | ${e.status} | ${e.beforeTokens} | ${e.afterTokens} | ${dSign}${e.deltaTokens}${dPct} |`
+      );
+    }
+  } else {
+    lines.push("", "_No tool schema token deltas between base and head._");
+  }
+  if (report.violations.length > 0) {
+    lines.push("", "### Budget & Dialect Gates");
+    for (const v of report.violations) {
+      lines.push(`- ${escapeMdCell(v)}`);
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
 // src/cli.ts
-var HELP = `mcp-schema-budget v${MCP_SCHEMA_BUDGET_VERSION} \u2014 Deterministic MCP tool-schema compatibility & token-budget CI gate
+var HELP = `mcp-schema-budget v${MCP_SCHEMA_BUDGET_VERSION} \u2014 Deterministic MCP tool-schema compatibility, AST token optimizer & token-budget CI gate
 
 Usage:
   mcp-schema-budget check [<tools.json>] [--stdio "<cmd>" | --url <mcp-url>] [--baseline <.mcp-budget.json>] [--max-total <tokens>] [--max-tool <tokens>] [--max-count <tools>] [--max-depth <depth>] [--max-growth-tokens <tokens>] [--max-growth-pct <pct>] [--dialects mcp-2026-core,anthropic-claude,anthropic-strict,openai-strict,google-gemini,google-gemini-openapi] [--format markdown|json|sarif|junit] [--json] [-o <out>]
   mcp-schema-budget snapshot [<tools.json>] [--stdio "<cmd>" | --url <mcp-url>] [--json] [-o .mcp-budget.json]
+  mcp-schema-budget optimize [<tools.json>] [--stdio "<cmd>" | --url <mcp-url>] [--target-tokens <tokens>] [--max-desc-chars <chars>] [--strip-defaults] [--strip-output-schemas] [--dialects ...] [--json] [-o <optimized-tools.json>]
+  mcp-schema-budget diff <base.json> <head.json> [--max-growth-tokens <tokens>] [--max-growth-pct <pct>] [--max-total <tokens>] [--dialects ...] [--format markdown|json] [--json] [-o <diff.out>]
 `;
 var CHECK_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "-o",
@@ -1806,7 +2248,25 @@ var CHECK_VALUE_FLAGS = /* @__PURE__ */ new Set([
   "--url"
 ]);
 var SNAPSHOT_VALUE_FLAGS = /* @__PURE__ */ new Set(["-o", "--output", "--stdio", "--url"]);
-var BOOLEAN_FLAGS = /* @__PURE__ */ new Set(["--json"]);
+var OPTIMIZE_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "-o",
+  "--output",
+  "--stdio",
+  "--url",
+  "--target-tokens",
+  "--max-desc-chars",
+  "--dialects"
+]);
+var DIFF_VALUE_FLAGS = /* @__PURE__ */ new Set([
+  "-o",
+  "--output",
+  "--max-growth-tokens",
+  "--max-growth-pct",
+  "--max-total",
+  "--dialects",
+  "--format"
+]);
+var BOOLEAN_FLAGS = /* @__PURE__ */ new Set(["--json", "--strip-defaults", "--strip-output-schemas"]);
 var VALID_FORMATS = /* @__PURE__ */ new Set(["markdown", "json", "sarif", "junit"]);
 var VALID_DIALECTS = new Set(ALL_DIALECTS);
 function normalizeArgv(args) {
@@ -1873,6 +2333,19 @@ function parseNonNegativeFloat(raw, flagName) {
   }
   return n;
 }
+function parseDialectsFlag(dialectsRaw) {
+  if (dialectsRaw === void 0) return void 0;
+  const parsedDialects = dialectsRaw.split(",").map((s) => s.trim()).filter(Boolean);
+  if (parsedDialects.length === 0) {
+    throw new Error("--dialects requires at least one dialect name");
+  }
+  for (const d of parsedDialects) {
+    if (!VALID_DIALECTS.has(d)) {
+      throw new Error(`Unknown dialect "${d}"; expected one of: ${ALL_DIALECTS.join(", ")}`);
+    }
+  }
+  return parsedDialects;
+}
 async function runCli(argv) {
   if (argv.includes("--version") || argv.includes("-v")) {
     process.stdout.write(`${MCP_SCHEMA_BUDGET_VERSION}
@@ -1886,10 +2359,42 @@ async function runCli(argv) {
   const cmd = argv[0];
   const jsonRequested = wantsJsonFromArgv(argv);
   try {
-    if (cmd !== "check" && cmd !== "snapshot") {
+    if (cmd === "diff") {
+      const { positional: positional2, flags: flags2, boolFlags: boolFlags2 } = parseCommandArgs(argv.slice(1), DIFF_VALUE_FLAGS);
+      if (positional2.length !== 2) {
+        throw new Error("diff requires exactly two positional files: <base.json> <head.json>");
+      }
+      const [baseFile, headFile] = positional2;
+      const baseJson = JSON.parse(await readFile(baseFile, "utf8"));
+      const headJson = JSON.parse(await readFile(headFile, "utf8"));
+      const maxGrowthTokens2 = flags2.get("--max-growth-tokens");
+      const maxGrowthPct2 = flags2.get("--max-growth-pct");
+      const maxTotal2 = flags2.get("--max-total");
+      const targetDialects = parseDialectsFlag(flags2.get("--dialects"));
+      const format2 = flags2.get("--format") ?? (boolFlags2.has("--json") ? "json" : "markdown");
+      if (format2 !== "markdown" && format2 !== "json") {
+        throw new Error(`Invalid diff --format "${format2}"; expected markdown or json`);
+      }
+      const diffReport = diffToolSchemaBudgets(baseJson, headJson, {
+        ...maxGrowthTokens2 !== void 0 ? { maxGrowthTokens: parseNonNegativeInt(maxGrowthTokens2, "--max-growth-tokens") } : {},
+        ...maxGrowthPct2 !== void 0 ? { maxGrowthPercent: parseNonNegativeFloat(maxGrowthPct2, "--max-growth-pct") } : {},
+        ...maxTotal2 !== void 0 ? { maxTotalTokens: parseNonNegativeInt(maxTotal2, "--max-total") } : {},
+        ...targetDialects ? { targetDialects } : {}
+      });
+      const rendered2 = format2 === "json" ? JSON.stringify(diffReport, null, 2) + "\n" : formatStickyPrDiffMarkdown(diffReport);
+      const outPath2 = flags2.get("-o") ?? flags2.get("--output");
+      if (outPath2) {
+        await mkdir(dirname(resolve(outPath2)), { recursive: true });
+        await writeFile(outPath2, rendered2, "utf8");
+      } else {
+        process.stdout.write(rendered2);
+      }
+      return diffReport.passed ? 0 : 1;
+    }
+    if (cmd !== "check" && cmd !== "snapshot" && cmd !== "optimize") {
       throw new Error(`Unknown command "${String(cmd)}". Run with --help for usage.`);
     }
-    const allowedFlags = cmd === "check" ? CHECK_VALUE_FLAGS : SNAPSHOT_VALUE_FLAGS;
+    const allowedFlags = cmd === "check" ? CHECK_VALUE_FLAGS : cmd === "optimize" ? OPTIMIZE_VALUE_FLAGS : SNAPSHOT_VALUE_FLAGS;
     const { positional, flags, boolFlags } = parseCommandArgs(argv.slice(1), allowedFlags);
     if (positional.length > 1) {
       throw new Error(`Unexpected extra positional argument "${positional[1]}"`);
@@ -1907,6 +2412,37 @@ async function runCli(argv) {
     const target = fileTarget ?? (stdioCmd ? `stdio:${stdioCmd}` : `http:${httpUrl}`);
     const tools = stdioCmd ? await introspectStdioMcpTools(stdioCmd) : httpUrl ? await introspectHttpMcpTools(httpUrl) : extractToolsFromPayload(JSON.parse(await readFile(fileTarget, "utf8")));
     const outPath = flags.get("-o") ?? flags.get("--output");
+    if (cmd === "optimize") {
+      const targetTokensRaw = flags.get("--target-tokens");
+      const maxDescRaw = flags.get("--max-desc-chars");
+      const targetDialects = parseDialectsFlag(flags.get("--dialects"));
+      const optReport = optimizeToolSchemas(tools, {
+        ...targetTokensRaw !== void 0 ? { targetTotalTokens: parseNonNegativeInt(targetTokensRaw, "--target-tokens") } : {},
+        ...maxDescRaw !== void 0 ? { maxDescriptionChars: parseNonNegativeInt(maxDescRaw, "--max-desc-chars") } : {},
+        stripDefaults: boolFlags.has("--strip-defaults"),
+        stripOutputSchemas: boolFlags.has("--strip-output-schemas"),
+        ...targetDialects ? { targetDialects } : {}
+      });
+      const payloadJson = JSON.stringify({ tools: optReport.tools }, null, 2) + "\n";
+      if (outPath) {
+        await mkdir(dirname(resolve(outPath)), { recursive: true });
+        await writeFile(outPath, payloadJson, "utf8");
+        if (boolFlags.has("--json")) {
+          const { tools: _omitted, ...summary } = optReport;
+          process.stdout.write(JSON.stringify({ ...summary, output: resolve(outPath) }, null, 2) + "\n");
+        } else {
+          process.stdout.write(
+            `Optimized ${optReport.tools.length} MCP tools: ${optReport.beforeTotalTokens} -> ${optReport.afterTotalTokens} tokens (-${optReport.savedTokens} tokens, -${optReport.savedPercent}%) -> ${outPath}
+`
+          );
+        }
+      } else if (boolFlags.has("--json")) {
+        process.stdout.write(JSON.stringify(optReport, null, 2) + "\n");
+      } else {
+        process.stdout.write(payloadJson);
+      }
+      return optReport.targetTokensMet ? 0 : 1;
+    }
     if (cmd === "snapshot") {
       const lock = createBudgetLockfile(tools);
       const serialized = JSON.stringify(lock, null, 2) + "\n";
@@ -1944,19 +2480,8 @@ async function runCli(argv) {
     }
     const maxGrowthPct = flags.get("--max-growth-pct");
     if (maxGrowthPct !== void 0) policy.maxGrowthPercent = parseNonNegativeFloat(maxGrowthPct, "--max-growth-pct");
-    const dialectsRaw = flags.get("--dialects");
-    if (dialectsRaw !== void 0) {
-      const parsedDialects = dialectsRaw.split(",").map((s) => s.trim()).filter(Boolean);
-      if (parsedDialects.length === 0) {
-        throw new Error("--dialects requires at least one dialect name");
-      }
-      for (const d of parsedDialects) {
-        if (!VALID_DIALECTS.has(d)) {
-          throw new Error(`Unknown dialect "${d}"; expected one of: ${ALL_DIALECTS.join(", ")}`);
-        }
-      }
-      policy.targetDialects = parsedDialects;
-    }
+    const parsedDialects = parseDialectsFlag(flags.get("--dialects"));
+    if (parsedDialects) policy.targetDialects = parsedDialects;
     const format = flags.get("--format") ?? (boolFlags.has("--json") ? "json" : "markdown");
     if (!VALID_FORMATS.has(format)) {
       throw new Error(`Invalid --format "${format}"; expected markdown, json, sarif, or junit`);
